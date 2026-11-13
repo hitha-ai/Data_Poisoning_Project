@@ -1,9 +1,11 @@
-
 import os
+import csv
 import numpy as np
 
+# Cleaned up imports
+from src.attack import simulate_label_flipping, simulate_feature_perturbation
+from src.supervised_detector import detect_with_supervised_ai
 from src.data_loader import load_and_preprocess_data
-from src.attack import simulate_label_flipping
 from src.detector import detect_poisoned_samples
 from src.advanced_detectors import (
     detect_with_isolation_forest,
@@ -11,27 +13,37 @@ from src.advanced_detectors import (
 )
 from src.evaluate import train_and_evaluate
 
+from src.visualization import (
+    plot_pca_poisoning,
+    plot_detection_confusion_matrix,
+    plot_before_after_bar_chart,
+    plot_network_graph
+)
 
-def calculate_detection_metrics(
-    actual_indices, detected_indices, total_samples
-):
-    actual_set = set(actual_indices)
-    detected_set = set(detected_indices)
 
-    tp = len(actual_set & detected_set)
-    fp = len(detected_set - actual_set)
-    fn = len(actual_set - detected_set)
+# --------------------------------------------------
+# 1. DETECTION PERFORMANCE METRICS
+# --------------------------------------------------
+
+def calculate_detection_metrics(actual_indices, detected_indices, total_samples):
+
+    actual = set(actual_indices)
+    detected = set(detected_indices)
+
+    tp = len(actual.intersection(detected))
+    fp = len(detected - actual)
+    fn = len(actual - detected)
     tn = total_samples - tp - fp - fn
 
-    precision = tp / (tp + fp) if tp + fp else 0
-    recall = tp / (tp + fn) if tp + fn else 0
+    precision = tp / (tp + fp) if (tp + fp) else 0
+    recall = tp / (tp + fn) if (tp + fn) else 0
 
     f1 = (
         2 * precision * recall / (precision + recall)
-        if precision + recall else 0
+        if (precision + recall) else 0
     )
 
-    fpr = fp / (fp + tn) if fp + tn else 0
+    fpr = fp / (fp + tn) if (fp + tn) else 0
 
     return {
         "precision": precision,
@@ -41,265 +53,339 @@ def calculate_detection_metrics(
     }
 
 
-def run_pipeline():
+# --------------------------------------------------
+# 2. SAMPLE REMOVAL MITIGATION
+# --------------------------------------------------
 
-    print("=" * 85)
-    print(" DATA POISONING DETECTOR COMPARISON EXPERIMENTS ")
-    print("=" * 85)
+def evaluate_sample_removal(
+    X_train,
+    y_train_poisoned,
+    detected_indices,
+    X_test,
+    y_test
+):
 
-    # Load dataset
-    data_path = os.path.join("data", "glass.csv")
+    total_samples = len(y_train_poisoned)
 
-    X_train, X_test, y_train, y_test = (
-        load_and_preprocess_data(data_path)
+    keep_indices = np.array([
+        i for i in range(total_samples)
+        if i not in set(detected_indices)
+    ])
+
+    if len(keep_indices) == 0:
+        return None
+
+    # Support both pandas DataFrames/Series and NumPy arrays
+    if hasattr(X_train, "iloc"):
+        X_remaining = X_train.iloc[keep_indices]
+    else:
+        X_remaining = X_train[keep_indices]
+
+    y_remaining = np.asarray(y_train_poisoned).flatten()[keep_indices]
+
+    results = train_and_evaluate(
+        X_remaining,
+        y_remaining,
+        X_test,
+        y_test
     )
 
-    print("\nDataset loaded successfully.")
-    print("Training samples:", len(X_train))
-    print("Testing samples :", len(X_test))
+    return results["accuracy"]
 
-    # Clean baseline
-    baseline = train_and_evaluate(
+
+# --------------------------------------------------
+# 3. MAIN EXPERIMENT
+# --------------------------------------------------
+
+def main():
+
+    os.makedirs("results", exist_ok=True)
+
+    # Load dataset
+    X_train, X_test, y_train, y_test = load_and_preprocess_data(
+        "data/glass.csv"
+    )
+
+    total_samples = len(X_train)
+
+    # --------------------------------------------------
+    # CLEAN BASELINE
+    # --------------------------------------------------
+
+    print("\n========== CLEAN BASELINE ==========")
+
+    clean_results = train_and_evaluate(
         X_train, y_train, X_test, y_test
     )
 
-    print("\nClean Baseline Accuracy:", round(baseline["accuracy"], 4))
-    print("Clean Baseline F1      :", round(baseline["f1"], 4))
+    print(f"Clean Accuracy : {clean_results['accuracy']:.4f}")
+    print(f"Clean Precision: {clean_results['precision']:.4f}")
+    print(f"Clean Recall   : {clean_results['recall']:.4f}")
+    print(f"Clean F1-score : {clean_results['f1']:.4f}")
 
-    # Experimental settings
-    poisoning_rates = [0.05, 0.10, 0.15, 0.20, 0.30]
-    random_seeds = [42, 7, 21, 100, 2026]
+    # --------------------------------------------------
+    # SINGLE EXPERIMENT FOR VISUALIZATIONS
+    # --------------------------------------------------
 
-    detector_names = [
-        "KNN",
-        "Isolation Forest",
-        "LOF"
-    ]
+    poison_rate = 0.15
+    seed = 42
 
-    detection_metrics = [
-        "precision",
-        "recall",
-        "f1",
-        "fpr"
-    ]
+    print("\n========== VISUALIZATION EXPERIMENT ==========")
+    print(f"Poisoning Rate: {poison_rate * 100}%")
 
-    model_metrics = [
-        "poisoned_accuracy",
-        "correction_accuracy",
-        "removal_accuracy"
-    ]
+    y_train_poisoned = simulate_label_flipping(
+        y_train,
+        poison_rate=poison_rate,
+        random_state=seed
+    )
 
-    # Store results
-    all_results = {
-        rate: {
-            "model": {
-                metric: [] for metric in model_metrics
-            },
-            "detectors": {
-                detector: {
-                    metric: [] for metric in detection_metrics
-                }
-                for detector in detector_names
+    y_train_flat = np.asarray(y_train).flatten()
+    y_poisoned_flat = np.asarray(y_train_poisoned).flatten()
+
+    actual_poisoned_indices = np.where(
+        y_train_flat != y_poisoned_flat
+    )[0]
+
+    # KNN detection and correction
+    detected_indices, y_train_corrected = detect_poisoned_samples(
+        X_train, y_train_poisoned
+    )
+
+    # Evaluate poisoned model
+    poisoned_results = train_and_evaluate(
+        X_train, y_train_poisoned, X_test, y_test
+    )
+
+    # Evaluate corrected model
+    defended_results = train_and_evaluate(
+        X_train, y_train_corrected, X_test, y_test
+    )
+
+    print(f"Poisoned Accuracy: {poisoned_results['accuracy']:.4f}")
+    print(f"Corrected Accuracy: {defended_results['accuracy']:.4f}")
+
+    # Generate visualizations
+    print("\nGenerating visualizations...")
+
+    plot_pca_poisoning(
+        X_train,
+        y_train,
+        y_train_poisoned,
+        detected_indices
+    )
+
+    plot_detection_confusion_matrix(
+        actual_poisoned_indices,
+        detected_indices,
+        total_samples
+    )
+
+    plot_before_after_bar_chart(
+        clean_results,
+        poisoned_results,
+        defended_results
+    )
+
+    plot_network_graph(
+        X_train,
+        y_train_poisoned,
+        detected_indices
+    )
+
+    print("All four visualizations generated successfully.")
+
+    # --------------------------------------------------
+    # 25 EXPERIMENTS
+    # --------------------------------------------------
+
+    print("\n========== RUNNING 25 EXPERIMENTS ==========")
+
+    poison_rates = [0.05, 0.10, 0.15, 0.20, 0.30]
+    seeds = [42, 7, 21, 100, 2026]
+
+    all_results = []
+
+    for rate in poison_rates:
+
+        for seed in seeds:
+
+            print(
+                f"\nPoisoning Rate: {rate * 100}% | Seed: {seed}"
+            )
+
+            # 1. Simulate attack (Label Flipping)
+            y_poisoned = simulate_label_flipping(
+                y_train,
+                poison_rate=rate,
+                random_state=seed
+            )
+
+            actual_indices = np.where(
+                np.asarray(y_train).flatten()
+                != np.asarray(y_poisoned).flatten()
+            )[0]
+
+            # 2. Run detection methods
+
+            # KNN
+            knn_detected, y_corrected = detect_poisoned_samples(
+                X_train, y_poisoned
+            )
+
+            # Isolation Forest
+            isolation_detected = detect_with_isolation_forest(
+                X_train
+            )
+
+            # Local Outlier Factor
+            lof_detected = detect_with_lof(
+                X_train
+            )
+            
+            # NEW: Supervised AI (Random Forest Detector)
+            supervised_detected = detect_with_supervised_ai(
+                X_train, 
+                y_poisoned, 
+                actual_indices, 
+                random_state=seed
+            )
+
+            detectors = {
+                "KNN": knn_detected,
+                "IsolationForest": isolation_detected,
+                "LOF": lof_detected,
+                "SupervisedAI": supervised_detected # Added here
             }
-        }
-        for rate in poisoning_rates
-    }
 
-    # Run experiments
-    for rate in poisoning_rates:
-
-        print("\n" + "=" * 85)
-        print(f" POISONING RATE: {rate * 100:.0f}% ")
-        print("=" * 85)
-
-        for seed in random_seeds:
-
-            print(f"\nRun with random seed: {seed}")
-
-            # Step 1: Simulate label-flipping attack
-            y_train_poisoned, actual_indices = (
-                simulate_label_flipping(
-                    y_train,
-                    poison_rate=rate,
-                    random_state=seed
-                )
+            # 3. Evaluate poisoned model
+            poisoned_metrics = train_and_evaluate(
+                X_train, y_poisoned, X_test, y_test
             )
 
-            print("Poisoned samples:", len(actual_indices))
-
-            # Step 2: Evaluate poisoned model
-            poisoned = train_and_evaluate(
-                X_train,
-                y_train_poisoned,
-                X_test,
-                y_test
+            # 4. Evaluate KNN label correction
+            corrected_metrics = train_and_evaluate(
+                X_train, y_corrected, X_test, y_test
             )
 
-            # Step 3: KNN detection
-            knn_indices, y_corrected = detect_poisoned_samples(
-                X_train,
-                y_train_poisoned,
-                k_neighbors=5,
-                min_agreement=4
-            )
-
-            # Step 4: Isolation Forest detection
-            isolation_indices = detect_with_isolation_forest(
-                X_train,
-                contamination="auto",
-                random_state=42
-            )
-
-            # Step 5: LOF detection
-            lof_indices = detect_with_lof(
-                X_train,
-                contamination="auto",
-                n_neighbors=5
-            )
-
-            # Collect detections
-            detected_by_method = {
-                "KNN": knn_indices,
-                "Isolation Forest": isolation_indices,
-                "LOF": lof_indices
+            # 5. Evaluate detection and sample removal
+            row = {
+                "poison_rate": rate,
+                "seed": seed,
+                "poisoned_accuracy": poisoned_metrics["accuracy"],
+                "knn_corrected_accuracy": corrected_metrics["accuracy"]
             }
 
-            # Step 6: Evaluate all three detectors
-            for detector_name, detected_indices in (
-                detected_by_method.items()
-            ):
+            for method, detected in detectors.items():
 
-                detection = calculate_detection_metrics(
+                detection_metrics = calculate_detection_metrics(
                     actual_indices,
-                    detected_indices,
-                    len(X_train)
+                    detected,
+                    total_samples
                 )
 
-                for metric in detection_metrics:
-                    all_results[rate]["detectors"][
-                        detector_name
-                    ][metric].append(detection[metric])
-
-                print(
-                    f"{detector_name:<20} | "
-                    f"Detected: {len(detected_indices):<4} | "
-                    f"Precision: {detection['precision']:.4f} | "
-                    f"Recall: {detection['recall']:.4f} | "
-                    f"F1: {detection['f1']:.4f} | "
-                    f"FPR: {detection['fpr']:.4f}"
+                removal_accuracy = evaluate_sample_removal(
+                    X_train,
+                    y_poisoned,
+                    detected,
+                    X_test,
+                    y_test
                 )
 
-            # Step 7: KNN-based mitigation
-            # Mitigation A: Label correction
-            correction = train_and_evaluate(
-                X_train,
-                y_corrected,
-                X_test,
-                y_test
+                prefix = method.lower()
+
+                row[f"{prefix}_precision"] = detection_metrics["precision"]
+                row[f"{prefix}_recall"] = detection_metrics["recall"]
+                row[f"{prefix}_f1"] = detection_metrics["f1"]
+                row[f"{prefix}_fpr"] = detection_metrics["fpr"]
+                row[f"{prefix}_removal_accuracy"] = (
+                    removal_accuracy if removal_accuracy is not None else ""
+                )
+
+            # Round floating-point values for readable CSV output
+            for key, value in row.items():
+                if isinstance(value, (float, np.floating)):
+                    row[key] = round(float(value), 4)
+
+            all_results.append(row)
+
+            print(
+                f"Poisoned Accuracy: {poisoned_metrics['accuracy']:.4f}"
+            )
+            print(
+                f"KNN Corrected Accuracy: {corrected_metrics['accuracy']:.4f}"
+            )
+            print(
+                f"Supervised AI F1-Score: {row['supervisedai_f1']:.4f}"
             )
 
-            # Mitigation B: Sample removal
-            suspicious_set = set(knn_indices)
+    # --------------------------------------------------
+    # SAVE EXPERIMENT RESULTS TO CSV
+    # --------------------------------------------------
 
-            keep_indices = [
-                i for i in range(len(X_train))
-                if i not in suspicious_set
+    csv_path = "results/experiment_results.csv"
+
+    with open(csv_path, "w", newline="") as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=all_results[0].keys()
+        )
+
+        writer.writeheader()
+        writer.writerows(all_results)
+
+    print(f"\nExperiment records saved to: {csv_path}")
+
+    # --------------------------------------------------
+    # FINAL SUMMARY: MEAN AND STANDARD DEVIATION
+    # --------------------------------------------------
+
+    print("\n========== FINAL EXPERIMENT SUMMARY ==========")
+
+    # Added the new supervised metrics to the summary
+    summary_metrics = [
+        "poisoned_accuracy",
+        "knn_corrected_accuracy",
+        "knn_f1",
+        "isolationforest_f1",
+        "lof_f1",
+        "supervisedai_f1",
+        "knn_removal_accuracy",
+        "isolationforest_removal_accuracy",
+        "lof_removal_accuracy",
+        "supervisedai_removal_accuracy"
+    ]
+
+    for rate in poison_rates:
+
+        rate_results = [
+            row for row in all_results
+            if row["poison_rate"] == rate
+        ]
+
+        print(f"\n--- Poisoning Rate: {rate * 100}% ---")
+
+        for metric in summary_metrics:
+
+            values = [
+                float(row[metric])
+                for row in rate_results
+                if row[metric] != ""
             ]
 
-            if hasattr(X_train, "iloc"):
-                X_filtered = X_train.iloc[keep_indices]
-            else:
-                X_filtered = X_train[keep_indices]
-
-            y_filtered = y_train_poisoned[keep_indices]
-
-            removal = train_and_evaluate(
-                X_filtered,
-                y_filtered,
-                X_test,
-                y_test
-            )
-
-            # Store model results
-            current_model_results = {
-                "poisoned_accuracy": poisoned["accuracy"],
-                "correction_accuracy": correction["accuracy"],
-                "removal_accuracy": removal["accuracy"]
-            }
-
-            for metric in model_metrics:
-                all_results[rate]["model"][metric].append(
-                    current_model_results[metric]
-                )
-
-            print(
-                f"Poisoned Accuracy: {poisoned['accuracy']:.4f} | "
-                f"KNN Correction Accuracy: {correction['accuracy']:.4f} | "
-                f"KNN Removal Accuracy: {removal['accuracy']:.4f}"
-            )
-
-    # Final results
-    print("\n\n")
-    print("=" * 100)
-    print(" FINAL RESULTS: MEAN AND STANDARD DEVIATION ")
-    print("=" * 100)
-
-    print(f"\nClean Baseline Accuracy: {baseline['accuracy']:.4f}")
-    print(f"Clean Baseline F1      : {baseline['f1']:.4f}")
-
-    # Model performance summary
-    model_columns = [
-        ("poisoned_accuracy", "Poisoned Accuracy"),
-        ("correction_accuracy", "KNN Correction Accuracy"),
-        ("removal_accuracy", "KNN Removal Accuracy")
-    ]
-
-    for rate in poisoning_rates:
-
-        print("\n" + "-" * 100)
-        print(f"POISONING RATE: {rate * 100:.0f}%")
-        print("-" * 100)
-
-        print("\nMODEL PERFORMANCE")
-
-        for metric, label in model_columns:
-
-            values = all_results[rate]["model"][metric]
-
-            mean_value = np.mean(values)
-            std_value = np.std(values, ddof=1)
-
-            print(
-                f"{label:<28}: "
-                f"{mean_value:.4f} +/- {std_value:.4f}"
-            )
-
-        # Detector comparison
-        print("\nDETECTOR PERFORMANCE")
-
-        for detector_name in detector_names:
-
-            print(f"\n{detector_name}")
-
-            for metric in detection_metrics:
-
-                values = all_results[rate]["detectors"][
-                    detector_name
-                ][metric]
+            if values:
 
                 mean_value = np.mean(values)
-                std_value = np.std(values, ddof=1)
+                std_value = np.std(values)
 
                 print(
-                    f"  {metric.capitalize():<12}: "
-                    f"{mean_value:.4f} +/- {std_value:.4f}"
+                    f"{metric}: "
+                    f"Mean = {mean_value:.4f}, "
+                    f"Std = {std_value:.4f}"
                 )
 
-    print("\n" + "=" * 100)
-    print(" ALL 25 EXPERIMENTS COMPLETED ")
-    print(" THREE DETECTORS COMPARED SUCCESSFULLY ")
-    print("=" * 100)
+    print("\n========== ALL EXPERIMENTS COMPLETED ==========")
 
 
 if __name__ == "__main__":
-    run_pipeline()
+    main()
